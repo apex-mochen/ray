@@ -1684,6 +1684,13 @@ class DataContext:
     def set_config(self, key: str, value: Any) -> None:
         """Set the value for a key-value style config.
 
+        Set ``expression_min_bytes_per_bundle`` to a positive byte count to
+        opt into bundling inputs for task-based Arrow projections and filters
+        that run in a separate stage after ``map_batches`` at the end of the
+        pipeline or before a separate write stage. The target is approximate
+        because an input block is consumed whole. Bundling can change the
+        number of output blocks. Leave the key unset for the default behavior.
+
         Args:
             key: The key of the config.
             value: The value of the config.

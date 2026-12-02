@@ -32,6 +32,9 @@ from ray.data._internal.logical.rules import (
     SetReadParallelismRule,
     TopNRewriteRule,
 )
+from ray.data._internal.logical.rules.bundle_expression_inputs import (
+    BundleExpressionInputs,
+)
 from ray.util.annotations import DeveloperAPI
 
 _LOGICAL_RULESET = Ruleset(
@@ -131,6 +134,9 @@ class PhysicalOptimizer(Optimizer):
     @property
     def rules(self) -> List[Rule]:
         return [rule_cls() for rule_cls in get_physical_ruleset()]
+
+    def _post_optimize(self, plan: PhysicalPlan) -> PhysicalPlan:
+        return BundleExpressionInputs().apply(plan)
 
 
 def get_execution_plan(

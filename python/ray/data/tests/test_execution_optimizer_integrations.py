@@ -1,3 +1,4 @@
+import re
 import sys
 
 import numpy as np
@@ -7,10 +8,108 @@ import pytest
 
 import ray
 from ray.data._internal.util import rows_same
+from ray.data.expressions import col
 from ray.data.tests.conftest import *  # noqa
 from ray.data.tests.test_util import _check_usage_record
 from ray.data.tests.util import extract_values
 from ray.tests.conftest import *  # noqa
+
+
+@pytest.mark.parametrize(
+    "error_budget,expect_reduction",
+    [pytest.param(0, True, id="strict"), pytest.param(1, False, id="tolerant")],
+)
+def test_bundle_arrow_expression_inputs(
+    ray_start_regular_shared_2_cpus,
+    restore_data_context,
+    error_budget,
+    expect_reduction,
+):
+    context = restore_data_context
+    context.execution_options.preserve_order = True
+    context.max_errored_blocks = error_budget
+    expected = [{"id": i} for i in range(2, 57)]
+    task_counts = []
+    for target in (None, 64):
+        context.set_config("expression_min_bytes_per_bundle", target)
+        result = (
+            ray.data.range(57, override_num_blocks=19)
+            .map_batches(
+                lambda batch: batch,
+                batch_format="pyarrow",
+                batch_size=None,
+                num_cpus=0.5,
+            )
+            .filter(expr=col("id") >= 2)
+            .select_columns(["id"])
+            .materialize()
+        )
+        assert result.take_all() == expected
+        task_count = re.search(
+            r"^Operator \d+ Filter.*?: (\d+) tasks executed", result.stats(), re.M
+        )
+        assert task_count, result.stats()
+        task_counts.append(int(task_count.group(1)))
+
+    baseline, bundled = task_counts
+    assert (bundled < baseline) == expect_reduction
+    assert bundled <= baseline
+
+
+def test_expression_bundling_keeps_downstream_batch_boundaries(
+    ray_start_regular_shared_2_cpus, restore_data_context
+):
+    context = restore_data_context
+    context.execution_options.preserve_order = True
+    outputs = []
+    for target in (None, 64):
+        context.set_config("expression_min_bytes_per_bundle", target)
+        result = (
+            ray.data.range(57, override_num_blocks=19)
+            .map_batches(
+                lambda batch: batch,
+                batch_format="pyarrow",
+                batch_size=None,
+                num_cpus=0.5,
+            )
+            .filter(expr=col("id") >= 2)
+            .map_batches(
+                lambda batch: pa.table({"rows": [len(batch)]}),
+                batch_format="pyarrow",
+                batch_size=None,
+                num_cpus=0.5,
+            )
+        )
+        outputs.append(result.take_all())
+    assert outputs[0] == outputs[1]
+
+
+def test_expression_bundling_preserves_shared_upstream_fanout(
+    ray_start_regular_shared_2_cpus, restore_data_context
+):
+    context = restore_data_context
+    context.execution_options.preserve_order = True
+    snapshots = []
+    for target in (None, 64):
+        context.set_config("expression_min_bytes_per_bundle", target)
+        upstream = ray.data.range(57, override_num_blocks=19).map_batches(
+            lambda batch: batch,
+            batch_format="pyarrow",
+            batch_size=None,
+            num_cpus=0.5,
+        )
+        left = upstream.filter(expr=col("id") < 27).select_columns(["id"])
+        right = upstream.filter(expr=col("id") >= 27).select_columns(["id"])
+        result = left.union(right).materialize()
+        ids = [row["id"] for row in result.take_all()]
+        assert sorted(ids) == list(range(57))
+        task_counts = re.findall(
+            r"^Operator \d+ Filter.*?: (\d+) tasks executed", result.stats(), re.M
+        )
+        assert len(task_counts) == 2, result.stats()
+        snapshots.append((ids, task_counts))
+
+    assert snapshots[0] == snapshots[1]
 
 
 def test_from_modin_e2e(ray_start_regular_shared_2_cpus):
